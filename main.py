@@ -15,7 +15,7 @@ import metaculus
 
 TOURNAMENTS = os.environ.get("TOURNAMENTS") or "minibench,spring-futureeval-2027"
 # One run per entry, as model:effort. Two different models make different mistakes, so they average well.
-AGENTS = os.environ.get("AGENTS") or "claude-opus-5-6:max,claude-fable-5-2:high"
+AGENTS = os.environ.get("AGENTS") or "claude-opus-5-6:xhigh,claude-fable-5-2:high"
 AT_ONCE = int(os.environ.get("AT_ONCE") or 3)
 
 
