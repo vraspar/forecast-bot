@@ -1,0 +1,37 @@
+name: Forecast
+
+# Runs only when the repository variable BOT_ENABLED is "true".
+# "Run workflow" by hand uses the unscored testing area unless you type another tournament.
+on:
+  schedule:
+    - cron: "4,24,44 * * * *"
+  workflow_dispatch:
+    inputs:
+      tournaments:
+        description: Tournament to forecast
+        default: bot-testing-area
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forecast
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    if: github.event_name == 'workflow_dispatch' || vars.BOT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: npm install --global @anthropic-ai/claude-code@2.1.331
+      - run: python main.py
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          TOURNAMENTS: ${{ inputs.tournaments || vars.TOURNAMENTS }}
+          AGENTS: ${{ vars.AGENTS }}
