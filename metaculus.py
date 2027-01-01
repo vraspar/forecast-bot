@@ -8,9 +8,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 API = "https://www.metaculus.com/api"
 TYPES = ("binary", "multiple_choice", "numeric", "discrete")
+# Market Pulse questions stay open for days and only the forecast standing at the end counts, so those get one
+# update. The other tournaments allow one forecast per question.
+UPDATED_TOURNAMENTS = "market-pulse"
+UPDATE_WINDOW = timedelta(hours=2)  # long enough for several timer runs, as GitHub can start them late
 
 
 def _call(method: str, path: str, body=None, tries: int = 4):
@@ -36,14 +41,15 @@ def _call(method: str, path: str, body=None, tries: int = 4):
 
 
 def open_questions(tournament: str) -> list[dict]:
-    """Open questions in one tournament that this bot has not forecast yet, soonest to close first."""
+    """Open questions in one tournament that need a forecast now, soonest deadline first."""
     found, offset = [], 0
+    update = tournament.startswith(UPDATED_TOURNAMENTS)
     while True:
         query = urllib.parse.urlencode(
             {
                 "tournaments": tournament,
                 "statuses": "open",
-                "forecast_type": ",".join(TYPES),
+                "forecast_type": ",".join((*TYPES, "group_of_questions")),
                 "include_description": "true",
                 "limit": 50,
                 "offset": offset,
@@ -51,25 +57,53 @@ def open_questions(tournament: str) -> list[dict]:
         )
         page = _call("GET", f"/posts/?{query}")
         for post in page["results"]:
-            question = post.get("question")
-            if question and question.get("status") == "open" and question.get("type") in TYPES:
-                found.append({**question, "post_id": post["id"]})
+            for question in _questions(post):
+                if question.get("status") == "open" and question.get("type") in TYPES:
+                    found.append({**question, "update_near_close": update})
         offset += 50
         if not page.get("next") or not page["results"]:
             break
-    waiting = [q for q in found if not already_forecast(q)]
-    return sorted(waiting, key=lambda q: q.get("scheduled_close_time") or "9999")
+    return sorted(filter(needs_forecast, found), key=lambda q: deadline(q) or datetime.max.replace(tzinfo=timezone.utc))
+
+
+def _questions(post: dict) -> list[dict]:
+    """A post holds one question, or a group whose subquestions share the group's rules."""
+    group = post.get("group_of_questions")
+    if not group:
+        return [{**post["question"], "post_id": post["id"]}] if post.get("question") else []
+    questions = []
+    for part in group["questions"]:
+        shared = {
+            field: "\n\n".join(text for text in (group.get(field), part.get(field)) if text)
+            for field in ("resolution_criteria", "fine_print", "description")
+        }
+        questions.append({**part, **shared, "post_id": post["id"]})
+    return questions
 
 
 def details(question: dict) -> dict:
     """The full, current version of a question. The list can leave fields out."""
     post = _call("GET", f"/posts/{question['post_id']}/")
-    return {**post["question"], "post_id": question["post_id"]}
+    current = next(q for q in _questions(post) if q["id"] == question["id"])
+    return {**current, "update_near_close": question.get("update_near_close", False)}
 
 
-def already_forecast(question: dict) -> bool:
+def deadline(question: dict) -> datetime | None:
+    """When the standing forecast is scored. This can be before the question closes."""
+    times = [question.get("spot_scoring_time"), question.get("scheduled_close_time")]
+    return min((datetime.fromisoformat(t.replace("Z", "+00:00")) for t in times if t), default=None)
+
+
+def needs_forecast(question: dict) -> bool:
+    """True for a new question, and once more near the deadline where updates are allowed."""
     latest = (question.get("my_forecasts") or {}).get("latest") or {}
-    return latest.get("forecast_values") is not None
+    if latest.get("forecast_values") is None:
+        return True
+    end = deadline(question)
+    if not question.get("update_near_close") or end is None:
+        return False
+    window_opens = end - UPDATE_WINDOW
+    return latest["start_time"] < window_opens.timestamp() <= datetime.now(timezone.utc).timestamp()
 
 
 def post_forecast(question: dict, forecast) -> None:

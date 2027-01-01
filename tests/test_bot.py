@@ -182,5 +182,85 @@ class Flow(unittest.TestCase):
         self.assertNotIn("because", line)
 
 
+def iso(hours):
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
+
+
+def group_post(closes=3.0, forecast_hours_ago=None):
+    """A group in the shape the API returns: rules on the group, range and times on each subquestion."""
+    latest = None
+    if forecast_hours_ago is not None:
+        made = datetime.now(timezone.utc) - timedelta(hours=forecast_hours_ago)
+        latest = {"start_time": made.timestamp(), "forecast_values": [0.1, 0.9]}
+
+    def part(number, label, status, high):
+        return {
+            **number_question(0, high), "id": number, "title": f"Highest VIX? ({label})", "label": label, "status": status,
+            "scheduled_close_time": iso(closes), "spot_scoring_time": iso(closes),
+            "description": "", "resolution_criteria": "", "fine_print": f"Only {label}.", "my_forecasts": {"latest": latest},
+        }
+
+    return {
+        "id": 9, "title": "Highest VIX?", "question": None,
+        "group_of_questions": {
+            "description": "About the VIX.", "resolution_criteria": "Resolves to the high.", "fine_print": "Cboe decides.",
+            "questions": [part(91, "Week 1", "open", 50), part(92, "Week 2", "open", 80), part(93, "Week 3", "upcoming", 50)],
+        },
+    }
+
+
+class GroupsAndUpdates(unittest.TestCase):
+    def listed(self, tournament, post):
+        with mock.patch("metaculus._call", return_value={"results": [post], "next": None}):
+            return [q["id"] for q in metaculus.open_questions(tournament)]
+
+    def run_bot(self, tournament, post):
+        """One timer run against a fake server. Returns the forecasts and comments it was sent."""
+        sent = {"/questions/forecast/": [], "/comments/create/": []}
+
+        def server(method, path, body=None):
+            if method == "POST":
+                return sent[path].append(body)
+            return {"results": [post], "next": None} if "?" in path else post
+
+        good = ([0.5], {"reasoning": "because", "sources": []}, {"api_price_usd": 0.1, "seconds": 5})
+        with mock.patch.dict(os.environ, {"METACULUS_TOKEN": "x"}), mock.patch("main.TOURNAMENTS", tournament), \
+             mock.patch("metaculus._call", server), mock.patch("agent.ask", return_value=good), \
+             mock.patch("agent.pool", side_effect=lambda values, question: [question["scaling"]["range_max"]]):
+            self.assertEqual(main.main(), 0)
+        return [b[0] for b in sent["/questions/forecast/"]], sent["/comments/create/"]
+
+    def test_each_open_subquestion_gets_its_own_forecast_and_comment(self):
+        forecasts, comments = self.run_bot("market-pulse-27q1", group_post())
+        self.assertEqual({f["question"]: f["continuous_cdf"] for f in forecasts}, {91: [50], 92: [80]})
+        self.assertEqual([c["on_post"] for c in comments], [9, 9])
+        self.assertEqual({c["text"].split("\n")[0] for c in comments}, {"**Week 1**", "**Week 2**"})
+        self.assertTrue(all(c["is_private"] for c in comments))
+
+    def test_the_agent_reads_the_rules_of_the_group_and_of_the_subquestion(self):
+        with mock.patch("metaculus._call", return_value={"results": [group_post()], "next": None}):
+            text = agent.describe(metaculus.open_questions("market-pulse-27q1")[0])
+        for part in ("Week 1", "Resolves to the high.", "Cboe decides.\n\nOnly Week 1.", "About the VIX."):
+            self.assertIn(part, text)
+
+    def test_market_pulse_is_updated_once_and_only_near_the_end(self):
+        for closes, made, due in ((5, 40, False), (1.5, 40, True), (1.5, 0.2, False)):
+            found = self.listed("market-pulse-27q1", group_post(closes, made))
+            self.assertEqual(found, [91, 92] if due else [], (closes, made))
+
+    def test_an_early_scoring_time_counts_as_the_end(self):
+        post = group_post(closes=50, forecast_hours_ago=40)
+        post["group_of_questions"]["questions"][0]["spot_scoring_time"] = iso(1)
+        self.assertEqual(self.listed("market-pulse-27q1", post), [91])
+
+    def test_other_tournaments_never_get_a_second_forecast(self):
+        for tournament in ("minibench", "spring-futureeval-2027"):
+            for closes in (2.9, 1.5, 0.1):
+                done = group_post(closes, forecast_hours_ago=2.5)
+                single = {"id": 9, "question": done["group_of_questions"]["questions"][0], "group_of_questions": None}
+                for post in (done, single):
+                    self.assertEqual(self.run_bot(tournament, post), ([], []))
+
+
 if __name__ == "__main__":
     unittest.main()

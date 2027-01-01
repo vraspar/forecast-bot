@@ -1,4 +1,4 @@
-"""Forecast every new open question once, then stop. A timer runs this every 20 minutes.
+"""Forecast every question that needs it, then stop. A timer runs this every 20 minutes.
 
 Logs are public on GitHub, so they show question numbers and usage, never a forecast.
 """
@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 import agent
 import metaculus
 
-TOURNAMENTS = os.environ.get("TOURNAMENTS") or "minibench,spring-futureeval-2027"
+TOURNAMENTS = os.environ.get("TOURNAMENTS") or "minibench,spring-futureeval-2027,market-pulse-27q1"
 # One run per entry, as model:effort. Two different models make different mistakes, so they average well.
 AGENTS = os.environ.get("AGENTS") or "claude-opus-5-6:xhigh,claude-fable-5-2:high"
 AT_ONCE = int(os.environ.get("AT_ONCE") or 3)
@@ -47,9 +47,11 @@ def forecast(question: dict) -> tuple[object, str, list[dict]]:
 
 def handle(question: dict) -> str:
     question = metaculus.details(question)
-    if metaculus.already_forecast(question) or question.get("status") != "open":
-        return f"{question['post_id']}: nothing to do"
+    if question.get("status") != "open" or not metaculus.needs_forecast(question):
+        return f"{name(question)}: nothing to do"
     value, comment, usages = forecast(question)
+    if question.get("label"):  # the comments of a whole group share one page
+        comment = f"**{question['label']}**\n\n{comment}"
     metaculus.post_forecast(question, value)
     try:
         metaculus.post_comment(question, comment)
@@ -57,15 +59,17 @@ def handle(question: dict) -> str:
         raise CommentMissing(f"forecast posted, comment failed: {error}") from error
     price = sum(u["api_price_usd"] for u in usages)
     longest = max(u["seconds"] for u in usages)
-    return f"{question['post_id']}: posted from {len(usages)} run(s), {longest}s, would cost ${price:.2f} at API prices"
+    return f"{name(question)}: posted from {len(usages)} run(s), {longest}s, would cost ${price:.2f} at API prices"
 
 
 def closes_soon(question: dict) -> bool:
     """True when the next timer run may be too late."""
-    closes = question.get("scheduled_close_time")
-    if not closes:
-        return False
-    return datetime.fromisoformat(closes.replace("Z", "+00:00")) - datetime.now(timezone.utc) < timedelta(hours=1)
+    end = metaculus.deadline(question)
+    return end is not None and end - datetime.now(timezone.utc) < timedelta(hours=1)
+
+
+def name(question: dict) -> str:
+    return f"{question['post_id']}/{question['id']}"
 
 
 def main() -> int:
@@ -81,7 +85,7 @@ def main() -> int:
         except Exception as error:
             alarm = True
             print(f"Could not list {tournament}: {error}")
-    print(f"{len(questions)} new open question(s)")
+    print(f"{len(questions)} question(s) to forecast")
     with ThreadPoolExecutor(AT_ONCE) as pool:
         jobs = {pool.submit(handle, q): q for q in questions.values()}
         for job, question in jobs.items():
@@ -89,7 +93,7 @@ def main() -> int:
                 print(job.result())
             except Exception as error:
                 alarm = alarm or isinstance(error, CommentMissing) or closes_soon(question)
-                print(f"{question['post_id']}: failed. {error}")
+                print(f"{name(question)}: failed. {error}")
     return 1 if alarm else 0
 
 
